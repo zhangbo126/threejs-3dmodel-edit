@@ -72,7 +72,7 @@
 
 <script setup name="modelEdit">
 import { ModelEditPanel, ModelChoose, ImplantCodeDialog } from "@/components/index";
-import { onMounted, ref, getCurrentInstance, onBeforeUnmount, computed } from "vue";
+import { onMounted, onActivated, onDeactivated, ref, getCurrentInstance, onBeforeUnmount, computed } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import renderModel from "@/utils/renderModel";
@@ -279,6 +279,13 @@ onMounted(async () => {
   initModelBaseData();
   // 全屏监听事件
   document.addEventListener("fullscreenchange", addEventListenerFullscreen);
+});
+// keep-alive 缓存：切到模型库等其它页面时暂停渲染，返回时恢复，避免隐藏页面后台空转
+onActivated(() => {
+  store.modelApi?.onResumeRender?.();
+});
+onDeactivated(() => {
+  store.modelApi?.onPauseRender?.();
 });
 onBeforeUnmount(() => {
   store.modelApi.onClearModelData();

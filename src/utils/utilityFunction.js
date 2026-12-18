@@ -157,3 +157,16 @@ export function findObjectInScene(scene, { type }) {
   return found;
 }
 
+// 渲染像素比上限：高分屏（Retina/移动端）下限制到 1.5，避免 2x/3x 渲染带来的像素量暴涨
+export const RENDER_PIXEL_RATIO_LIMIT = 1.5;
+
+/**
+ * 获取用于 WebGL 渲染的像素比（按设备独立像素比并限制上限）
+ * @param {Number} [limit=RENDER_PIXEL_RATIO_LIMIT] 最大像素比
+ * @return {Number} 实际使用的像素比
+ */
+export function getRenderPixelRatio(limit = RENDER_PIXEL_RATIO_LIMIT) {
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  return Math.min(dpr, limit);
+}
+

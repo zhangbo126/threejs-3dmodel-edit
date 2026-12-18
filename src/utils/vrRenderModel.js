@@ -6,7 +6,7 @@ import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader";
 //导入控制器模块，轨道控制器
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls";
-import { lightPosition } from "@/utils/utilityFunction";
+import { lightPosition, getRenderPixelRatio } from "@/utils/utilityFunction";
 import { ElMessage } from "element-plus";
 
 class vrRenderModel {
@@ -64,10 +64,15 @@ class vrRenderModel {
   }
   // 创建渲染器
   initRender() {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true }); //设置抗锯齿
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      preserveDrawingBuffer: false,
+      powerPreference: "high-performance"
+    }); //设置抗锯齿
 
-    //设置屏幕像素比
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+    //设置屏幕像素比（高分屏限制上限，避免渲染像素量暴涨）
+    this.renderer.setPixelRatio(getRenderPixelRatio());
     //渲染的尺寸大小
     const { clientHeight, clientWidth } = this.container;
     this.renderer.setSize(clientWidth, clientHeight);
@@ -186,7 +191,8 @@ class vrRenderModel {
     this.model.traverse(v => {
       if (v.isMesh && v.material) {
         v.castShadow = true;
-        v.frustumCulled = false;
+        // 普通网格恢复视锥剔除（仅蒙皮网格关闭），减少视野外绘制
+        v.frustumCulled = !v.isSkinnedMesh;
       }
     });
     //设置模型位置
