@@ -24,6 +24,7 @@ import { findObjectInScene } from "@/utils/utilityFunction";
 import backgroundModules from "./modelEditClass/backgroundModules";
 import lightModules from "./modelEditClass/lightModules";
 import materialModules from "./modelEditClass/materialModules";
+import { createProceduralSkyTexture, getProceduralViewUrl } from "@/utils/proceduralSky";
 
 const colors = ["#FF4500", "#90EE90", "#00CED1", "#1E90FF", "#C71585", "#FF4500", "#FAD400", "#1F93FF", "#90F090", "#C71585"];
 class renderModel {
@@ -172,14 +173,17 @@ class renderModel {
   // 创建场景
   async initScene() {
     this.scene = new THREE.Scene();
-    const texture = new THREE.TextureLoader().load(getAssetsFile("image/view-4.png"));
+    // 默认背景：程序化全景（对应原 view-4 穹顶温室），纯代码着色器生成
+    const texture = createProceduralSkyTexture(this.renderer, getProceduralViewUrl(4));
     texture.mapping = THREE.EquirectangularReflectionMapping;
-    this.scene.SRGBColorSpace = THREE.SRGBColorSpace;
+    this.scene.colorSpace = THREE.SRGBColorSpace;
     this.scene.background = texture;
     this.scene.environment = texture;
     this.scene.backgroundIntensity = 1;
     this.scene.backgroundBlurriness = 1;
-    texture.dispose();
+    // 交由背景模块统一跟踪，切换背景时可正确释放渲染目标
+    this.backgroundModules.currentTexture = texture;
+    this.backgroundModules.currentBackgroundType = "panorama";
   }
   // 创建相机
   initCamera() {
@@ -690,6 +694,8 @@ class renderModel {
         v.material.dispose();
       }
     });
+    // 释放背景纹理（含程序化全景渲染目标）
+    this.backgroundModules?.dispose?.();
     this.scene.clear();
     this.renderer.dispose();
     this.renderer.clear();

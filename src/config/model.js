@@ -1,5 +1,7 @@
 import { getAssetsFile } from "@/utils/utilityFunction";
 import { MODEL_TYPE_ENUM } from "./constant";
+import { PROCEDURAL_SKY_SCENES } from "@/utils/proceduralSkyShaders";
+import { getProceduralViewUrl } from "@/utils/proceduralSky";
 const modelList = [
   {
     name: "人物(女)",
@@ -195,15 +197,15 @@ const backgroundList = [
   }
 ];
 
-let viewImageList = [];
-for (let i = 0; i <= 15; i++) {
-  const image = {
-    id: i,
-    url: getAssetsFile(`image/view-${i + 1}.png`),
-    file: `threeFile/hdr/${i + 1}.hdr`
-  };
-  viewImageList.push(image);
-}
+// 全景图列表：全部改为程序化全景（GLSL 着色器生成）
+// id 仍为 0~15，与旧配置保持一致；viewImg 为程序化虚拟地址，url 字段保留仅作兼容
+let viewImageList = PROCEDURAL_SKY_SCENES.map((scene, index) => ({
+  id: scene.id,
+  name: scene.name,
+  url: getAssetsFile(`image/view-${index + 1}.png`),
+  viewImg: getProceduralViewUrl(index + 1),
+  file: `threeFile/hdr/${index + 1}.hdr`
+}));
 
 const mapImageList = [
   {

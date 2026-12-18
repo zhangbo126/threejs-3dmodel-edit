@@ -104,13 +104,23 @@
       <el-scrollbar max-height="600px" v-show="config.type == 3">
         <el-row>
           <el-col :span="6" :style="{ textAlign: 'center' }" v-for="view in viewImageList" :key="view.id">
-            <el-image
-              @click="onChangeViewImage(view)"
-              class="w-[60px] h-[60px] mb-[8px] cursor-pointer"
-              :class="activeViewImageId == view.id ? 'border-[2px] border-[#18c174]' : ''"
-              :src="view.url"
-              fit="cover"
-            />
+            <el-tooltip effect="dark" :content="view.name" placement="top">
+              <div
+                @click="onChangeViewImage(view)"
+                class="relative w-[60px] h-[60px] mb-[8px] cursor-pointer overflow-hidden box-border bg-[#2a2c38]"
+                :class="activeViewImageId == view.id ? 'border-[2px] border-[#18c174]' : ''"
+              >
+                <img
+                  v-if="viewThumbnails[view.id]"
+                  class="block w-full h-full object-cover"
+                  :src="viewThumbnails[view.id]"
+                  :alt="view.name"
+                />
+                <div v-else class="flex items-center justify-center w-full h-full text-[12px] text-[#8a8d9c]">
+                  {{ view.name }}
+                </div>
+              </div>
+            </el-tooltip>
           </el-col>
         </el-row>
         <el-row v-show="config.type == 3">
@@ -197,11 +207,12 @@
   </div>
 </template>
 <script setup>
-import { ref, reactive, computed } from "vue";
+import { ref, reactive, computed, onMounted } from "vue";
 import { useMeshEditStore } from "@/store/meshEditStore";
 import { PREDEFINE_COLORS } from "@/config/constant";
 import { backgroundList, viewImageList } from "@/config/model.js";
 import { getFileType, getAssetsFile } from "@/utils/utilityFunction";
+import { getProceduralViewUrl, generateProceduralSkyThumbnails } from "@/utils/proceduralSky";
 import { ElMessage } from "element-plus";
 
 const store = useMeshEditStore();
@@ -209,7 +220,8 @@ const config = reactive({
   visible: true,
   type: 3, //1 颜色 2 图片  3全景图
   image: getAssetsFile("image/model-bg-3.jpg"),
-  viewImg: getAssetsFile("image/view-4.png"),
+  // 默认全景：程序化全景（对应原 view-4 穹顶温室）
+  viewImg: getProceduralViewUrl(4),
   color: "#000",
   blurriness: 1,
   intensity: 1
@@ -218,6 +230,16 @@ const config = reactive({
 const loading = ref(false);
 const activeBackgroundId = ref(3);
 const activeViewImageId = ref(3);
+// 程序化全景缩略图（由 GLSL 着色器实时渲染生成）
+const viewThumbnails = reactive({});
+
+onMounted(() => {
+  // 延迟到首帧后再生成缩略图，避免阻塞面板挂载
+  requestAnimationFrame(() => {
+    const thumbnails = generateProceduralSkyThumbnails(viewImageList);
+    Object.assign(viewThumbnails, thumbnails);
+  });
+});
 
 const optionsDisable = computed(() => {
   const { visible } = config;
@@ -252,10 +274,11 @@ const onChangeImage = ({ id, url }) => {
   store.modelApi.backgroundModules.onSetSceneImage(url);
 };
 //选择全景图
-const onChangeViewImage = async ({ id, url }) => {
+const onChangeViewImage = async ({ id, url, viewImg }) => {
   try {
     loading.value = true;
-    config.viewImg = url;
+    // 优先使用程序化全景虚拟地址，兼容旧数据结构
+    config.viewImg = viewImg || url;
     activeViewImageId.value = id;
     await store.modelApi.backgroundModules.onSetSceneViewImage(config);
   } finally {
@@ -267,6 +290,8 @@ const onChangeViewImage = async ({ id, url }) => {
 // 上传外部图片
 const onUploadTexture = async file => {
   const filePath = URL.createObjectURL(file.raw);
+  // 外部资源不匹配内置列表，取消选中态
+  activeViewImageId.value = -1;
   await store.modelApi.backgroundModules.onSetStorageViewImage(filePath, getFileType(file.name));
   URL.revokeObjectURL(filePath);
   ElMessage.success("操作成功");
@@ -274,6 +299,7 @@ const onUploadTexture = async file => {
 
 //上传外部视频
 const onUploadTextureVideo = async file => {
+  activeViewImageId.value = -1;
   await store.modelApi.backgroundModules.onSetStorageViewVideo(file);
   ElMessage.success("操作成功");
 };

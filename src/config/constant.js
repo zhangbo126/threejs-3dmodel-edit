@@ -121,7 +121,8 @@ export const MODEL_DEFAULT_CONFIG = {
     visible: true,
     type: 3,
     image: getAssetsFile("image/model-bg-3.jpg"),
-    viewImg: getAssetsFile("image/view-4.png"),
+    // 程序化全景虚拟地址（对应原 view-4 穹顶温室，纯代码生成，无需图片资源）
+    viewImg: "procedural://view-4",
     color: "#000"
   },
   material: {

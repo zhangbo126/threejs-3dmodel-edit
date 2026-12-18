@@ -30,6 +30,7 @@ import { CSS3DObject, CSS3DRenderer } from "three/addons/renderers/CSS3DRenderer
 import { vertexShader, fragmentShader } from "@/config/constant.js";
 import { mapImageList } from "@/config/model";
 import { lightPosition, onlyKey, debounce, getAssetsFile } from "@/utils/utilityFunction";
+import { isProceduralView, createProceduralSkyTexture } from "@/utils/proceduralSky";
 
 /**
  * @describe three.js 组件数据初始化方法
@@ -47,6 +48,8 @@ class renderModel {
     this.renderer = null;
     this.controls = null;
     this.model = null;
+    // 程序化全景背景纹理（用于销毁时释放渲染目标）
+    this.backgroundTexture = null;
 
     // 加载器配置
     this.fileLoaderMap = {
@@ -443,6 +446,12 @@ class renderModel {
       composer?.dispose();
     });
 
+    // 释放程序化全景纹理（内部同时释放渲染目标）
+    if (this.backgroundTexture) {
+      this.backgroundTexture.dispose();
+      this.backgroundTexture = null;
+    }
+
     // 移除事件监听
     this.container?.removeEventListener("mousemove", this.onMouseMoveListener);
     window.removeEventListener("resize", this.onWindowResizesListener);
@@ -485,7 +494,8 @@ class renderModel {
       "shaderPass",
       "glowMaterialList",
       "materials",
-      "css3DRenderer"
+      "css3DRenderer",
+      "backgroundTexture"
     ];
 
     properties.forEach(prop => {
@@ -534,6 +544,11 @@ class renderModel {
   setSceneBackground() {
     const { background } = this.config;
     if (!background) return false;
+    // 释放上一次由程序化全景创建的纹理与渲染目标
+    if (this.backgroundTexture) {
+      this.backgroundTexture.dispose();
+      this.backgroundTexture = null;
+    }
     // 设置背景
     if (background.visible) {
       const { color, image, viewImg, intensity, blurriness, type = 3 } = background;
@@ -547,13 +562,23 @@ class renderModel {
           bgTexture.dispose();
           break;
         case 3:
-          const texture = new THREE.TextureLoader().load(viewImg);
-          texture.mapping = THREE.EquirectangularReflectionMapping;
-          this.scene.background = texture;
-          this.scene.environment = texture;
-          this.scene.backgroundIntensity = intensity;
-          this.scene.backgroundBlurriness = blurriness;
-          texture.dispose();
+          // 程序化全景（procedural://view-N）：纯代码着色器生成，兼容旧图片URL配置
+          if (isProceduralView(viewImg)) {
+            const texture = createProceduralSkyTexture(this.renderer, viewImg);
+            this.backgroundTexture = texture;
+            this.scene.background = texture;
+            this.scene.environment = texture;
+            this.scene.backgroundIntensity = intensity;
+            this.scene.backgroundBlurriness = blurriness;
+          } else {
+            const texture = new THREE.TextureLoader().load(viewImg);
+            texture.mapping = THREE.EquirectangularReflectionMapping;
+            this.scene.background = texture;
+            this.scene.environment = texture;
+            this.scene.backgroundIntensity = intensity;
+            this.scene.backgroundBlurriness = blurriness;
+            texture.dispose();
+          }
           break;
         default:
           break;

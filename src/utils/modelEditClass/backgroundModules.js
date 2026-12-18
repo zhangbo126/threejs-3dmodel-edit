@@ -6,6 +6,7 @@
 import * as THREE from "three";
 import { RGBELoader } from "three/addons/loaders/RGBELoader.js";
 import { useMeshEditStore } from "@/store/meshEditStore";
+import { isProceduralView, createProceduralSkyTexture } from "@/utils/proceduralSky";
 
 const store = useMeshEditStore();
 export default class backgroundModules {
@@ -95,8 +96,10 @@ export default class backgroundModules {
 
   /**
    * 设置场景全景图
+   * @description 支持两种 viewImg：程序化全景虚拟地址（procedural://view-N，纯代码生成）
+   * 与真实图片 URL（兼容旧配置，沿用 TextureLoader 加载）
    * @param {Object} config - 全景图配置
-   * @param {string} config.viewImg - 全景图URL
+   * @param {string} config.viewImg - 全景图URL或程序化全景虚拟地址
    * @param {number} [config.blurriness=0] - 模糊度
    * @param {number} [config.intensity=1] - 强度
    * @returns {Promise<THREE.Texture>} 返回创建的纹理对象
@@ -106,17 +109,24 @@ export default class backgroundModules {
     try {
       const { blurriness = 0, intensity = 1, viewImg } = config;
 
-      const texture = await new Promise((resolve, reject) => {
-        new THREE.TextureLoader().load(
-          viewImg,
-          texture => {
-            texture.mapping = THREE.EquirectangularReflectionMapping;
-            resolve(texture);
-          },
-          undefined,
-          reject
-        );
-      });
+      let texture;
+      if (isProceduralView(viewImg)) {
+        // 程序化全景：使用 GLSL 着色器实时生成等距柱状全景纹理
+        texture = createProceduralSkyTexture(store.modelApi.renderer, viewImg);
+        if (!texture) throw new Error(`未找到程序化全景场景: ${viewImg}`);
+      } else {
+        texture = await new Promise((resolve, reject) => {
+          new THREE.TextureLoader().load(
+            viewImg,
+            texture => {
+              texture.mapping = THREE.EquirectangularReflectionMapping;
+              resolve(texture);
+            },
+            undefined,
+            reject
+          );
+        });
+      }
 
       this.setSceneTexture(texture, {
         intensity,
