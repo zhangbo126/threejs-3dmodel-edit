@@ -270,6 +270,131 @@ export function generateProceduralSkyThumbnails(sceneList = PROCEDURAL_SKY_SCENE
 }
 
 /**
+ * 渐进式生成程序化全景缩略图（异步分帧，避免同步渲染 16 张缩略图阻塞主线程）
+ * 每个缩略图单独占用一个宏任务，生成完成立即通过 onUpdate 回调交付，UI 可边生成边展示。
+ * @param {Array} sceneList 场景配置列表
+ * @param {Function} onUpdate (sceneId, dataURL) => void 单张生成完成回调
+ * @returns {{ cancel: Function }} 可取消句柄
+ */
+export function generateProceduralSkyThumbnailsAsync(sceneList = PROCEDURAL_SKY_SCENES, onUpdate) {
+  let cancelled = false;
+  let renderer = null;
+  let target = null;
+  let timerId = null;
+
+  // 与同步版本一致：兼容 config/model.js 的精简配置项
+  const normalizedList = (Array.isArray(sceneList) ? sceneList : [])
+    .map(item => {
+      if (!item) return null;
+      if (item.shader) return item;
+      return PROCEDURAL_SKY_SCENES.find(scene => scene.id === item.id) || null;
+    })
+    .filter(Boolean);
+
+  // 已经命中缓存的直接回调，无需进入渲染队列
+  const pendingList = [];
+  normalizedList.forEach(scene => {
+    if (thumbnailCache.has(scene.id)) {
+      onUpdate && onUpdate(scene.id, thumbnailCache.get(scene.id));
+    } else {
+      pendingList.push(scene);
+    }
+  });
+
+  const cleanup = () => {
+    if (target) {
+      target.dispose();
+      target = null;
+    }
+    if (renderer) {
+      renderer.dispose();
+      if (typeof renderer.forceContextLoss === "function") renderer.forceContextLoss();
+      renderer = null;
+    }
+  };
+
+  if (!pendingList.length) {
+    return { cancel: () => {} };
+  }
+
+  let pixels = null;
+  let canvas = null;
+  let ctx = null;
+  let rowBytes = 0;
+
+  const ensureResources = () => {
+    if (renderer) return true;
+    renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
+    renderer.setPixelRatio(1);
+    renderer.setSize(THUMB_WIDTH, THUMB_HEIGHT, false);
+    target = new THREE.WebGLRenderTarget(THUMB_WIDTH, THUMB_HEIGHT, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      generateMipmaps: false,
+      depthBuffer: false,
+      stencilBuffer: false
+    });
+    pixels = new Uint8Array(THUMB_WIDTH * THUMB_HEIGHT * 4);
+    canvas = document.createElement("canvas");
+    canvas.width = THUMB_WIDTH;
+    canvas.height = THUMB_HEIGHT;
+    ctx = canvas.getContext("2d");
+    rowBytes = THUMB_WIDTH * 4;
+    return true;
+  };
+
+  const step = index => {
+    timerId = null;
+    if (cancelled) {
+      cleanup();
+      return;
+    }
+    if (index >= pendingList.length) {
+      cleanup();
+      return;
+    }
+    try {
+      ensureResources();
+      const scene = pendingList[index];
+      renderSceneToTarget(renderer, scene, target, true);
+      renderer.readRenderTargetPixels(target, 0, 0, THUMB_WIDTH, THUMB_HEIGHT, pixels);
+
+      // WebGL 像素原点在左下角，写入画布前做垂直翻转
+      const imageData = ctx.createImageData(THUMB_WIDTH, THUMB_HEIGHT);
+      for (let y = 0; y < THUMB_HEIGHT; y++) {
+        const srcOffset = (THUMB_HEIGHT - 1 - y) * rowBytes;
+        imageData.data.set(pixels.subarray(srcOffset, srcOffset + rowBytes), y * rowBytes);
+      }
+      ctx.putImageData(imageData, 0, 0);
+      const dataUrl = canvas.toDataURL("image/png");
+      thumbnailCache.set(scene.id, dataUrl);
+      if (!cancelled && onUpdate) onUpdate(scene.id, dataUrl);
+    } catch (error) {
+      console.error("程序化全景缩略图生成失败:", error);
+      cleanup();
+      return;
+    }
+    if (cancelled) {
+      cleanup();
+      return;
+    }
+    // 让出主线程，下一帧再处理下一张
+    timerId = setTimeout(() => step(index + 1), 0);
+  };
+
+  timerId = setTimeout(() => step(0), 0);
+
+  return {
+    cancel() {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+      timerId = null;
+      cleanup();
+    }
+  };
+}
+
+/**
  * 获取单个程序化全景缩略图
  * @param {Number} sceneId 场景 id（0~15）
  * @returns {String|null} dataURL

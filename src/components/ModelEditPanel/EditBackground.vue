@@ -207,13 +207,21 @@
   </div>
 </template>
 <script setup>
-import { ref, reactive, computed, onMounted } from "vue";
+import { ref, reactive, computed, watch, onBeforeUnmount } from "vue";
 import { useMeshEditStore } from "@/store/meshEditStore";
 import { PREDEFINE_COLORS } from "@/config/constant";
 import { backgroundList, viewImageList } from "@/config/model.js";
 import { getFileType, getAssetsFile } from "@/utils/utilityFunction";
-import { getProceduralViewUrl, generateProceduralSkyThumbnails } from "@/utils/proceduralSky";
+import { getProceduralViewUrl, generateProceduralSkyThumbnailsAsync } from "@/utils/proceduralSky";
 import { ElMessage } from "element-plus";
+
+const props = defineProps({
+  // 当前面板页签是否处于激活状态（未激活时不提前生成缩略图，避免占用首屏主线程）
+  active: {
+    type: Boolean,
+    default: false
+  }
+});
 
 const store = useMeshEditStore();
 const config = reactive({
@@ -232,13 +240,29 @@ const activeBackgroundId = ref(3);
 const activeViewImageId = ref(3);
 // 程序化全景缩略图（由 GLSL 着色器实时渲染生成）
 const viewThumbnails = reactive({});
+let thumbnailTask = null;
+let thumbnailStarted = false;
 
-onMounted(() => {
-  // 延迟到首帧后再生成缩略图，避免阻塞面板挂载
-  requestAnimationFrame(() => {
-    const thumbnails = generateProceduralSkyThumbnails(viewImageList);
-    Object.assign(viewThumbnails, thumbnails);
+// 仅在背景页签首次激活后，按帧渐进生成缩略图：单张生成完立即显示，不再一次性阻塞主线程
+const startThumbnails = () => {
+  if (thumbnailStarted) return;
+  thumbnailStarted = true;
+  thumbnailTask = generateProceduralSkyThumbnailsAsync(viewImageList, (sceneId, dataUrl) => {
+    viewThumbnails[sceneId] = dataUrl;
   });
+};
+
+watch(
+  () => props.active,
+  active => {
+    if (active) startThumbnails();
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  thumbnailTask?.cancel?.();
+  thumbnailTask = null;
 });
 
 const optionsDisable = computed(() => {

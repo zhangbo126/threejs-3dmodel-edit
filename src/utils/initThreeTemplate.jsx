@@ -21,7 +21,6 @@ import { OutlinePass } from "three/examples/jsm/postprocessing/OutlinePass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
-import { FXAAShader } from "three/examples/jsm/shaders/FXAAShader.js";
 
 // Three.js渲染器
 import { CSS3DObject, CSS3DRenderer } from "three/addons/renderers/CSS3DRenderer.js";
@@ -29,8 +28,11 @@ import { CSS3DObject, CSS3DRenderer } from "three/addons/renderers/CSS3DRenderer
 // 项目配置和工具函数
 import { vertexShader, fragmentShader } from "@/config/constant.js";
 import { mapImageList } from "@/config/model";
-import { lightPosition, onlyKey, debounce, getAssetsFile } from "@/utils/utilityFunction";
+import { lightPosition, onlyKey, debounce, getAssetsFile, getRenderPixelRatio } from "@/utils/utilityFunction";
 import { isProceduralView, createProceduralSkyTexture } from "@/utils/proceduralSky";
+
+// 辉光合成器分辨率倍率（半分辨率足以保证柔光效果，同时大幅降低 GPU 负载）
+const GLOW_RENDER_SCALE = 0.5;
 
 /**
  * @describe three.js 组件数据初始化方法
@@ -100,6 +102,11 @@ class renderModel {
 
     // CSS3D渲染
     this.css3DRenderer = null;
+
+    // 性能相关：复用加载器、resize 节流帧
+    this.dracoLoader = null;
+    this.gltfLoader = null;
+    this._resizeRaf = null;
   }
 
   async init() {
@@ -137,13 +144,15 @@ class renderModel {
   }
   // 创建渲染器
   initRender() {
+    // 主画面经 EffectComposer（2x MSAA）合成，默认帧缓冲无需抗锯齿；关闭 preserveDrawingBuffer 提升合成效率
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: false,
       alpha: true,
-      preserveDrawingBuffer: true
-    }); //设置抗锯齿
-    //设置屏幕像素比
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+      preserveDrawingBuffer: false,
+      powerPreference: "high-performance"
+    });
+    //设置屏幕像素比（高分屏限制上限，避免 2x/3x 渲染像素量暴涨）
+    this.renderer.setPixelRatio(getRenderPixelRatio());
     //渲染的尺寸大小
     const { clientHeight, clientWidth } = this.container;
     this.renderer.setSize(clientWidth, clientHeight);
@@ -153,8 +162,11 @@ class renderModel {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     //曝光
     this.renderer.toneMappingExposure = 2;
+    // 阴影每帧只刷新一次，描边/辉光/主渲染多次 render 复用同一张阴影贴图
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.container.appendChild(this.renderer.domElement);
 
     // 创建一个CSS3DRenderer
@@ -194,7 +206,13 @@ class renderModel {
   }
   // 更新场景
   sceneAnimation() {
+    if (!this.renderer) {
+      this.renderAnimation = null;
+      return;
+    }
     this.renderAnimation = requestAnimationFrame(() => this.sceneAnimation());
+    // 每帧只刷新一次阴影贴图，描边/辉光/主渲染的多次 render 直接复用
+    this.renderer.shadowMap.needsUpdate = true;
     const { stage, tags } = this.config;
     //辉光效果开关开启时执行
     if (stage && stage.glow) {
@@ -212,54 +230,48 @@ class renderModel {
   }
   // 设置材质辉光
   setMeshFlow() {
-    this.scene.traverse(v => {
+    if (!this.glowComposer) return;
+    const glowList = this.glowMaterialList || [];
+    const scene = this.scene;
+    const prevBackground = scene.background;
+    const prevEnvironment = scene.environment;
+    const hiddenObjects = [];
+
+    // 隐藏不参与辉光的对象，代替每帧新建黑色材质，避免重复编译着色器与产生大量临时材质
+    scene.traverse(v => {
+      if (!v.visible) return;
       if (v instanceof THREE.GridHelper) {
-        this.materials.gridHelper = v.material;
-        v.material = new THREE.MeshStandardMaterial({ color: "#000" });
-      }
-      if (v instanceof THREE.Scene) {
-        this.materials.scene = v.background;
-        this.materials.environment = v.environment;
-        v.background = null;
-        v.environment = null;
-      }
-      if (!this.glowMaterialList.includes(v.name) && v.isMesh) {
-        this.materials[v.uuid] = v.material;
-        v.material = new THREE.MeshStandardMaterial({ color: "#000" });
+        v.visible = false;
+        hiddenObjects.push(v);
+      } else if (v.isMesh && !glowList.includes(v.name)) {
+        v.visible = false;
+        hiddenObjects.push(v);
       }
     });
+
+    scene.background = null;
+    scene.environment = null;
     this.glowComposer.render();
-    // 辉光渲染器执行完之后在恢复材质原效果
-    this.scene.traverse(v => {
-      if (this.materials[v.uuid]) {
-        v.material = this.materials[v.uuid];
-        delete this.materials[v.uuid];
-      }
-      if (v instanceof THREE.GridHelper) {
-        v.material = this.materials.gridHelper;
-        delete this.materials.gridHelper;
-      }
-      if (v instanceof THREE.Scene) {
-        v.background = this.materials.scene;
-        v.environment = this.materials.environment;
-        delete this.materials.scene;
-        delete this.materials.environment;
-      }
-    });
+    // 辉光渲染器执行完之后恢复现场
+    scene.background = prevBackground;
+    scene.environment = prevEnvironment;
+    for (let i = 0; i < hiddenObjects.length; i++) {
+      hiddenObjects[i].visible = true;
+    }
+
     this.effectComposer.render();
     this.controls.update();
   }
   // 创建效果合成器
   createEffectComposer() {
     const { clientHeight, clientWidth } = this.container;
-    const pixelRatio = this.renderer.getPixelRatio();
     const renderSize = new THREE.Vector2(clientWidth, clientHeight);
 
     // 主效果合成器
     this.effectComposer = new EffectComposer(
       this.renderer,
       new THREE.WebGLRenderTarget(clientWidth, clientHeight, {
-        samples: 4 // 增加采样次数来提高抗锯齿效果
+        samples: 2 // 2x MSAA：配合像素比上限已足够平滑，较 4x 显著降低合成带宽
       })
     );
 
@@ -275,14 +287,11 @@ class renderModel {
     // 输出通道
     this.effectComposer.addPass(new OutputPass());
 
-    // FXAA抗锯齿通道
-    const effectFXAA = new ShaderPass(FXAAShader);
-    effectFXAA.uniforms.resolution.value.set(1 / (clientWidth * pixelRatio), 1 / (clientHeight * pixelRatio));
-    effectFXAA.renderToScreen = true;
-    effectFXAA.needsSwap = true;
-    effectFXAA.material.uniforms.tDiffuse.value = 1.0;
-    effectFXAA.enabled = true;
-    this.effectComposer.addPass(effectFXAA);
+    // 说明：主合成目标已开启 2x MSAA，原先额外叠加的一层全屏 FXAA 属于重复抗锯齿，
+    // 在 Retina 屏上还要多跑一遍全屏分辨率着色，这里移除该通道以降低 GPU 负载。
+
+    // 统一按 pixelRatio 同步主合成器渲染目标尺寸，避免窗口 resize 前后分辨率跳变、像素量暴涨
+    this.effectComposer.setSize(clientWidth, clientHeight);
 
     // 辉光通道
     this.setupBloomEffect(clientWidth, clientHeight);
@@ -304,8 +313,10 @@ class renderModel {
     // 创建辉光通道
     this.unrealBloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0, 0, 0);
 
-    // 辉光合成器
-    const renderTarget = new THREE.WebGLRenderTarget(width * 2, height * 2, {
+    // 辉光合成器：半分辨率、关闭 MSAA（辉光本身经过多级模糊，半分辨率即可保持视觉效果）
+    const glowWidth = Math.max(1, Math.round(width * GLOW_RENDER_SCALE));
+    const glowHeight = Math.max(1, Math.round(height * GLOW_RENDER_SCALE));
+    const renderTarget = new THREE.WebGLRenderTarget(glowWidth, glowHeight, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       format: THREE.RGBAFormat,
@@ -316,6 +327,7 @@ class renderModel {
     this.glowComposer.renderToScreen = false;
     this.glowComposer.addPass(new RenderPass(this.scene, this.camera));
     this.glowComposer.addPass(this.unrealBloomPass);
+    this.glowComposer.setSize(glowWidth, glowHeight);
   }
 
   setupShaderPass() {
@@ -338,16 +350,24 @@ class renderModel {
     this.shaderPass.needsSwap = true;
     this.effectComposer.addPass(this.shaderPass);
   }
+  // 获取共享的 GLTF 加载器（避免每次加载都重新创建 DRACOLoader 与预加载解码器）
+  getSharedGLTFLoader() {
+    if (!this.gltfLoader) {
+      const dracoLoader = new DRACOLoader();
+      dracoLoader.setDecoderPath(`draco/`);
+      dracoLoader.setDecoderConfig({ type: "js" });
+      dracoLoader.preload();
+      this.dracoLoader = dracoLoader;
+      this.gltfLoader = new GLTFLoader().setDRACOLoader(dracoLoader);
+    }
+    return this.gltfLoader;
+  }
   // 加载模型
   loadModel({ filePath, fileType, map }) {
     return new Promise((resolve, reject) => {
       let loader;
       if (["glb", "gltf"].includes(fileType)) {
-        const dracoLoader = new DRACOLoader();
-        dracoLoader.setDecoderPath(`draco/`);
-        dracoLoader.setDecoderConfig({ type: "js" });
-        dracoLoader.preload();
-        loader = new GLTFLoader().setDRACOLoader(dracoLoader);
+        loader = this.getSharedGLTFLoader();
       } else {
         loader = this.fileLoaderMap[fileType];
       }
@@ -392,9 +412,18 @@ class renderModel {
     });
   }
   onWindowResize = () => {
+    // rAF 节流：一帧内多次触发只执行一次实际尺寸更新
+    if (this._resizeRaf) return;
+    this._resizeRaf = requestAnimationFrame(() => {
+      this._resizeRaf = null;
+      this.applyWindowResize();
+    });
+  };
+  // 实际更新窗口尺寸
+  applyWindowResize() {
+    if (!this.container || !this.renderer || !this.camera) return;
     // 获取容器尺寸
     const { clientHeight, clientWidth } = this.container;
-    const pixelRatio = this.renderer.getPixelRatio();
 
     // 更新相机参数
     this.camera.aspect = clientWidth / clientHeight;
@@ -402,31 +431,30 @@ class renderModel {
 
     // 更新渲染器尺寸
     this.renderer.setSize(clientWidth, clientHeight);
-    this.css3DRenderer.setSize(clientWidth, clientHeight);
+    this.css3DRenderer?.setSize(clientWidth, clientHeight);
 
     // 更新后期处理效果
     if (this.effectComposer) {
-      const fxaaPass = this.effectComposer.passes[3];
-      if (fxaaPass && fxaaPass.uniforms) {
-        fxaaPass.uniforms.resolution.value.set(1 / (clientWidth * pixelRatio), 1 / (clientHeight * pixelRatio));
-      }
       this.effectComposer.setSize(clientWidth, clientHeight);
     }
 
-    // 更新辉光效果
+    // 更新辉光效果（半分辨率）
     if (this.glowComposer) {
-      this.glowComposer.setSize(clientWidth, clientHeight);
+      const glowWidth = Math.max(1, Math.round(clientWidth * GLOW_RENDER_SCALE));
+      const glowHeight = Math.max(1, Math.round(clientHeight * GLOW_RENDER_SCALE));
+      this.glowComposer.setSize(glowWidth, glowHeight);
     }
-  };
+  }
   // 清除模型数据
   onClearModelData() {
     // 取消所有动画帧
-    [this.rotationAnimationFrame, this.renderAnimation, this.animationFrame].forEach(frame => {
+    [this.rotationAnimationFrame, this.renderAnimation, this.animationFrame, this._resizeRaf].forEach(frame => {
       if (frame) cancelAnimationFrame(frame);
     });
+    this._resizeRaf = null;
 
     // 清除场景中的网格和材质
-    this.scene.traverse(v => {
+    this.scene?.traverse(v => {
       if (v.type === "Mesh") {
         v.geometry?.dispose();
         v.material?.dispose();
@@ -445,6 +473,9 @@ class renderModel {
     [this.effectComposer, this.glowComposer].forEach(composer => {
       composer?.dispose();
     });
+    this.outlinePass?.dispose?.();
+    this.unrealBloomPass?.dispose?.();
+    this.shaderPass?.dispose?.();
 
     // 释放程序化全景纹理（内部同时释放渲染目标）
     if (this.backgroundTexture) {
@@ -459,6 +490,10 @@ class renderModel {
     // 清除场景和渲染器
     this.scene?.clear();
     this.renderer?.clear();
+    // 释放共享加载器
+    this.dracoLoader?.dispose?.();
+    this.dracoLoader = null;
+    this.gltfLoader = null;
     this.renderer?.dispose();
     this.camera?.clear();
 
@@ -530,7 +565,8 @@ class renderModel {
     this.model.traverse(v => {
       if (v.isMesh) {
         v.castShadow = true;
-        v.frustumCulled = false;
+        // 普通网格恢复视锥剔除（仅蒙皮网格关闭，避免动画时被误剔除）
+        v.frustumCulled = !v.isSkinnedMesh;
         if (v.material) {
           const newMaterial = v.material.clone();
           v.material = newMaterial;
@@ -595,7 +631,7 @@ class renderModel {
     material.meshList.forEach(v => {
       const mesh = this.model.getObjectByProperty("name", v.meshName);
       if (!mesh) return false;
-      const { color, opacity, depthWrite, wireframe, visible, type } = v;
+      const { color, opacity, depthWrite, depthTest, wireframe, visible, type, metalness, roughness, emissive, emissiveIntensity, envMapIntensity, flatShading, side } = v;
       const { map } = mesh?.material || {};
       if (material.materialType && map) {
         mesh.material = new THREE[type]({
@@ -652,6 +688,25 @@ class renderModel {
       //设置透明度
       mesh.material.transparent = true;
       mesh.material.opacity = opacity;
+      // ===== 扩展材质属性（兼容旧保存数据：字段缺失时保持材质默认值） =====
+      const materialState = mesh.material;
+      if (depthTest !== undefined) materialState.depthTest = depthTest;
+      if (metalness !== undefined && "metalness" in materialState) materialState.metalness = metalness;
+      if (roughness !== undefined && "roughness" in materialState) materialState.roughness = roughness;
+      if (emissive !== undefined && materialState.emissive) materialState.emissive.set(new THREE.Color(emissive));
+      if (emissiveIntensity !== undefined && "emissiveIntensity" in materialState) {
+        materialState.emissiveIntensity = emissiveIntensity;
+      }
+      if (envMapIntensity !== undefined && "envMapIntensity" in materialState) {
+        materialState.envMapIntensity = envMapIntensity;
+      }
+      if (flatShading !== undefined && "flatShading" in materialState) materialState.flatShading = !!flatShading;
+      if (side !== undefined) {
+        const sideValue = THREE[side];
+        if (sideValue !== undefined) materialState.side = sideValue;
+      }
+      // 平面着色/渲染面属于着色器编译参数，变更后需重新编译
+      if (flatShading !== undefined || side !== undefined) materialState.needsUpdate = true;
     });
   }
   // 设置辉光和模型操作数据回填
@@ -924,6 +979,8 @@ class renderModel {
 function createThreeDComponent(config) {
   const elementId = `three-model-${onlyKey(5, 10)}`;
   let modelApi = null;
+  // 组件创建时只生成一次防抖函数，避免每次 watch 触发都新建 timer 闭包
+  const handlePropsResize = debounce(() => modelApi?.onWindowResize?.(), 200);
 
   return defineComponent({
     name: "ThreeDComponent",
@@ -937,7 +994,7 @@ function createThreeDComponent(config) {
     watch: {
       $props: {
         handler: () => {
-          modelApi?.onWindowResize && debounce(modelApi.onWindowResize, 200)();
+          handlePropsResize();
         },
         deep: true
       }

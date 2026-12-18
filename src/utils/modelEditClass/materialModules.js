@@ -11,6 +11,84 @@ import { useMeshEditStore } from "@/store/meshEditStore";
 
 const store = useMeshEditStore();
 
+// 材质渲染面：配置中保存名称，运行时映射为 THREE 常量（保证保存/预览数据可读且稳定）
+const MATERIAL_SIDE_NAMES = {
+  [THREE.FrontSide]: "FrontSide",
+  [THREE.BackSide]: "BackSide",
+  [THREE.DoubleSide]: "DoubleSide"
+};
+const MATERIAL_SIDE_VALUES = {
+  FrontSide: THREE.FrontSide,
+  BackSide: THREE.BackSide,
+  DoubleSide: THREE.DoubleSide
+};
+
+/**
+ * 读取材质当前可编辑属性（含扩展属性），返回纯数据对象
+ * @param {THREE.Material} material - 材质对象
+ * @returns {Object} 可编辑属性集合
+ */
+function getMaterialEditableState(material) {
+  return {
+    color: material?.color ? new THREE.Color(material.color).getStyle() : "#ffffff",
+    wireframe: !!material?.wireframe,
+    depthWrite: material?.depthWrite !== false,
+    depthTest: material?.depthTest !== false,
+    opacity: typeof material?.opacity === "number" ? material.opacity : 1,
+    metalness: typeof material?.metalness === "number" ? material.metalness : 0,
+    roughness: typeof material?.roughness === "number" ? material.roughness : 1,
+    emissive: material?.emissive ? new THREE.Color(material.emissive).getStyle() : "#000000",
+    emissiveIntensity: typeof material?.emissiveIntensity === "number" ? material.emissiveIntensity : 1,
+    envMapIntensity: typeof material?.envMapIntensity === "number" ? material.envMapIntensity : 1,
+    flatShading: !!material?.flatShading,
+    side: MATERIAL_SIDE_NAMES[material?.side] || "DoubleSide"
+  };
+}
+
+/**
+ * 将可编辑属性写回 THREE 材质，自动跳过当前材质类型不支持的属性
+ * @param {THREE.Material} material - 目标材质
+ * @param {Object} state - 可编辑属性集合
+ */
+function applyMaterialEditableState(material, state) {
+  if (!material || !state) return;
+
+  if (state.color !== undefined && material.color) material.color.set(new THREE.Color(state.color));
+  if (state.wireframe !== undefined) material.wireframe = !!state.wireframe;
+  if (state.depthWrite !== undefined) material.depthWrite = !!state.depthWrite;
+  if (state.depthTest !== undefined) material.depthTest = !!state.depthTest;
+  if (state.opacity !== undefined) material.opacity = Number(state.opacity);
+
+  // 标准/物理材质专属属性：按能力写入，避免给其它材质类型添加无效字段
+  if (state.metalness !== undefined && "metalness" in material) material.metalness = Number(state.metalness);
+  if (state.roughness !== undefined && "roughness" in material) material.roughness = Number(state.roughness);
+  if (state.emissive !== undefined && material.emissive) material.emissive.set(new THREE.Color(state.emissive));
+  if (state.emissiveIntensity !== undefined && "emissiveIntensity" in material) {
+    material.emissiveIntensity = Number(state.emissiveIntensity);
+  }
+  if (state.envMapIntensity !== undefined && "envMapIntensity" in material) {
+    material.envMapIntensity = Number(state.envMapIntensity);
+  }
+
+  let needsUpdate = false;
+  if (state.flatShading !== undefined && "flatShading" in material) {
+    const flatShading = !!state.flatShading;
+    if (material.flatShading !== flatShading) {
+      material.flatShading = flatShading;
+      needsUpdate = true;
+    }
+  }
+  if (state.side !== undefined) {
+    const side = MATERIAL_SIDE_VALUES[state.side];
+    if (side !== undefined && material.side !== side) {
+      material.side = side;
+      needsUpdate = true;
+    }
+  }
+  // 平面着色/渲染面属于着色器编译参数，仅在发生变化时标记重编译，避免拖动滑杆时每帧重编译
+  if (needsUpdate) material.needsUpdate = true;
+}
+
 export default class MaterialModules {
   /**
    * 获取当前模型材质列表
@@ -23,7 +101,8 @@ export default class MaterialModules {
         if (!v.isMesh || !v.material) return;
 
         v.castShadow = true;
-        v.frustumCulled = false;
+        // 普通网格恢复视锥剔除（仅蒙皮网格关闭，避免动画时被误剔除），减少相机拉近后的无效绘制
+        v.frustumCulled = !v.isSkinnedMesh;
 
         if (Array.isArray(v.material)) {
           v.material = v.material[0];
@@ -57,7 +136,6 @@ export default class MaterialModules {
       mesh.material = newMaterial;
 
       const { mapId, uuid, userData, type, name, isMesh, visible } = mesh;
-      const { color, wireframe, depthWrite, opacity } = mesh.material;
 
       const meshData = {
         mapId,
@@ -67,7 +145,7 @@ export default class MaterialModules {
         name,
         isMesh,
         visible,
-        material: { color, wireframe, depthWrite, opacity }
+        material: getMaterialEditableState(mesh.material)
       };
 
       store.modelApi.modelMaterialList.push(meshData);
@@ -125,12 +203,17 @@ export default class MaterialModules {
     try {
       for (const texture of materials) {
         if (!texture.map?.image) continue;
-
+        const image = texture.map.image;
+        const sourceWidth = image.width || 200;
+        const sourceHeight = image.height || 200;
+        // 缩略图仅用于列表预览：先缩放到 200px 以内再导出，避免 1K/2K 大图每次转码卡顿
+        const scale = Math.min(1, 200 / Math.max(sourceWidth, sourceHeight, 1));
         const canvas = document.createElement("canvas");
-        canvas.width = canvas.height = 75;
+        canvas.width = Math.max(1, Math.round(sourceWidth * scale));
+        canvas.height = Math.max(1, Math.round(sourceHeight * scale));
 
         const context = canvas.getContext("2d");
-        context.drawImage(texture.map.image, 0, 0);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
 
         const textureMap = {
           url: canvas.toDataURL("image/png", 0.5)
@@ -153,30 +236,22 @@ export default class MaterialModules {
    */
   onSetModelMaterial(config) {
     try {
-      const { color, wireframe, depthWrite, opacity } = JSON.parse(JSON.stringify(config));
+      const state = JSON.parse(JSON.stringify(config));
       const uuid = store.selectMesh.uuid;
       const mesh = store.modelApi.scene.getObjectByProperty("uuid", uuid);
 
       if (mesh?.material) {
         const { name, map } = mesh.material;
-        Object.assign(mesh.material, {
-          map,
-          name,
-          transparent: true,
-          color: new THREE.Color(color),
-          wireframe,
-          depthWrite,
-          opacity
-        });
+        mesh.material.map = map;
+        mesh.material.name = name;
+        // 保持原有编辑行为：编辑透明度时自动开启透明通道
+        mesh.material.transparent = true;
+        applyMaterialEditableState(mesh.material, state);
 
         const listMesh = store.modelApi.modelMaterialList.find(v => v.uuid === uuid);
-        if (listMesh) {
-          Object.assign(listMesh.material, {
-            color: new THREE.Color(color),
-            wireframe,
-            depthWrite,
-            opacity
-          });
+        // 模型材质的列表项只保存轻量数据副本；几何体网格的列表项就是 Mesh 本身，无需覆盖
+        if (listMesh && listMesh.material && !listMesh.material.isMaterial) {
+          listMesh.material = getMaterialEditableState(mesh.material);
         }
       }
     } catch (error) {
@@ -399,14 +474,11 @@ export default class MaterialModules {
       store.modelApi.model.traverse(v => {
         if (!v.isMesh || !v.material) return;
 
-        const { color, opacity, depthWrite, wireframe, type } = v.material;
+        const { type } = v.material;
         meshList.push({
           meshName: v.name,
           meshFrom: v.meshFrom,
-          color: color.getStyle(),
-          opacity,
-          depthWrite,
-          wireframe,
+          ...getMaterialEditableState(v.material),
           visible: v.visible,
           type
         });
@@ -428,24 +500,32 @@ export default class MaterialModules {
       store.modelApi.model.traverse(v => {
         if (!v.isMesh || !v.material) return;
 
-        const { name, color, map, wireframe, depthWrite, opacity } = v.material;
+        // 记录切换前的完整可编辑属性，切换材质类型后尽量保留
+        const sourceMaterial = v.material;
+        const materialState = getMaterialEditableState(sourceMaterial);
+        const { name, map } = sourceMaterial;
+
+        // 源材质不支持的扩展属性（如基础材质没有金属度）不覆盖目标材质的自身默认值
+        const transferState = { ...materialState };
+        if (!("metalness" in sourceMaterial)) delete transferState.metalness;
+        if (!("roughness" in sourceMaterial)) delete transferState.roughness;
+        if (!sourceMaterial.emissive) delete transferState.emissive;
+        if (!("emissiveIntensity" in sourceMaterial)) delete transferState.emissiveIntensity;
+        if (!("envMapIntensity" in sourceMaterial)) delete transferState.envMapIntensity;
+        if (!("flatShading" in sourceMaterial)) delete transferState.flatShading;
 
         if (activeMesh.type) {
           v.material = new THREE[activeMesh.type]({
             map,
             transparent: true,
-            color,
+            color: materialState.color,
             name
           });
         } else {
-          v.material = store.modelApi.originalMaterials.get(v.uuid);
+          v.material = store.modelApi.originalMaterials.get(v.uuid).clone();
         }
 
-        if (depthWrite) v.material.depthWrite = depthWrite;
-        if (opacity) v.material.opacity = opacity;
-        if (wireframe) v.material.wireframe = wireframe;
-
-        v.material.side = THREE.DoubleSide;
+        applyMaterialEditableState(v.material, transferState);
       });
     } catch (error) {
       console.error("切换材质类型失败:", error);
@@ -463,7 +543,7 @@ export default class MaterialModules {
       store.modelApi.model.traverse(v => {
         if (!v.isMesh || !v.material) return;
         v.castShadow = true;
-        v.frustumCulled = false;
+        v.frustumCulled = !v.isSkinnedMesh;
         store.modelApi.modelMaterialList.push(v);
         store.modelApi.originalMaterials.set(v.uuid, v.material);
         v.mapId = v.name;
@@ -493,15 +573,17 @@ export default class MaterialModules {
       store.modelApi.modelMaterialList.forEach(v => {
         v.visible = true;
         const originalMaterial = store.modelApi.originalMaterials.get(v.uuid);
-        v.mapId = originalMaterial.userData.mapId;
-
-        const { color, wireframe, depthWrite, opacity } = originalMaterial;
-        Object.assign(v.material, {
-          color,
-          wireframe,
-          depthWrite,
-          opacity
-        });
+        if (originalMaterial?.userData?.mapId !== undefined) {
+          v.mapId = originalMaterial.userData.mapId;
+        }
+        const materialState = getMaterialEditableState(originalMaterial);
+        if (v.material?.isMaterial) {
+          // 几何体网格：列表项就是 Mesh 本身，v.material 是真实 THREE 材质
+          applyMaterialEditableState(v.material, materialState);
+        } else {
+          // 模型材质：列表项是轻量数据副本
+          v.material = materialState;
+        }
       });
 
       store.selectMeshAction({});

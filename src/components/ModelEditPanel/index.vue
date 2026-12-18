@@ -16,7 +16,7 @@
       <el-scrollbar max-height="calc(100vh - 88px)">
         <!-- 背景 -->
         <div v-show="activeTab == 'EditBackground'">
-          <edit-background ref="background"></edit-background>
+          <edit-background ref="background" :active="activeTab == 'EditBackground'"></edit-background>
         </div>
         <!-- 材质 -->
         <div v-show="activeTab == 'EditMaterial'">
