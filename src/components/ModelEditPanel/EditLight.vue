@@ -142,6 +142,7 @@
 import { reactive, computed, onMounted, getCurrentInstance } from "vue";
 import { useMeshEditStore } from "@/store/meshEditStore";
 import { PREDEFINE_COLORS, UPDATE_MODEL } from "@/config/constant";
+import { Refresh } from "@element-plus/icons-vue";
 
 const store = useMeshEditStore();
 const { $bus } = getCurrentInstance().proxy;
